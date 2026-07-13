@@ -266,7 +266,15 @@ where
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.flush_pipeline && !self.read_buf.is_empty() {
             Poll::Ready(Ok(()))
-        } else if self.write_buf.remaining() == 0 {
+        } else {
+            self.poll_flush_buffered(cx)
+        }
+    }
+
+    /// Flush buffered write data to the IO, ignoring the `flush_pipeline`
+    /// batching short-circuit that `poll_flush` applies.
+    fn poll_flush_buffered(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
         } else {
             if let WriteStrategy::Flatten = self.write_buf.strategy {
@@ -323,7 +331,7 @@ where
     }
 
     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
+        ready!(self.poll_flush_buffered(cx))?;
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 
@@ -951,6 +959,29 @@ mod tests {
         buffered.flush().await.expect("flush");
 
         assert_eq!(buffered.write_buf.queue.bufs_cnt(), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn shutdown_flushes_buffered_even_with_flush_pipeline() {
+        let _ = pretty_env_logger::try_init();
+
+        let mock = Mock::new().write(b"HTTP/1.1 200 OK\r\n\r\n").build();
+
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.write_buf.set_strategy(WriteStrategy::Flatten);
+
+        buffered.set_flush_pipeline(true);
+        buffered.read_buf.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+        buffered.headers_buf().extend(b"HTTP/1.1 200 OK\r\n\r\n");
+
+        futures_util::future::poll_fn(|cx| buffered.poll_flush(cx))
+            .await
+            .expect("flush");
+
+        futures_util::future::poll_fn(|cx| buffered.poll_shutdown(cx))
+            .await
+            .expect("shutdown");
     }
 
     // #[cfg(feature = "nightly")]
