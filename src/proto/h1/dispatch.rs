@@ -205,6 +205,13 @@ where
                 // we need to check it again. If it is still pending, it is safe to yield and rely
                 // on wake-up from the connection futures.
                 if self.poll_write(cx)?.is_pending() {
+                    // With no in-progress body, a pending write may have buffered a dispatched
+                    // response without flushing it, so flush now to send it and register a wake-up.
+                    // With a body in flight, its own wake-up drives the next flush, so leave the
+                    // flush cadence alone.
+                    if self.body_rx.is_none() {
+                        let _ = self.poll_flush(cx)?;
+                    }
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -452,10 +459,12 @@ where
         self.conn.close_write();
     }
 
-    /// If there is pending data in `body_rx`, and the connection is still in a body-writing state,
-    /// we can make progress writing if the connection is ready.
+    /// We can make progress writing if there's an in-progress response body, or
+    /// a dispatched response whose head we can still write.
     fn can_write_again(&mut self) -> bool {
-        !self.is_closing && self.body_rx.is_some() && self.conn.can_write_body()
+        !self.is_closing
+            && ((self.body_rx.is_some() && self.conn.can_write_body())
+                || (self.dispatch.should_poll() && self.conn.can_write_head()))
     }
 
     fn is_done(&self) -> bool {
